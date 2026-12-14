@@ -366,6 +366,12 @@ func channelHealthCandidates(ids []int) []int {
 			available = append(available, id)
 		}
 	}
+	if len(available) == 0 {
+		// 全部候选都被隔离（Factor=0）时不能直接返回空：那会让「所有渠道都
+		// 短暂失败过」的模型彻底无法路由，且没有任何请求能重新采样来恢复。
+		// 退回全部候选，让本轮真实请求充当探测，成功的渠道会被立刻救回。
+		return ids
+	}
 	return available
 }
 
