@@ -37,20 +37,68 @@ func InitRedisClient() (err error) {
 		FatalLog(LogText("failed to parse Redis connection string: %s", err.Error()))
 	}
 	opt.PoolSize = GetEnvOrDefault("REDIS_POOL_SIZE", 10)
+	// Railway 等平台上的 Redis 常通过 TCP 代理暴露，容器冷启动时偶发
+	// "connection reset by peer"/"EOF"。go-redis 默认单连接、无重试，一次抖动就
+	// 让 Ping 失败。这里放宽连接级重试，并把启动探测做成「多次退避重试」。
+	opt.MaxRetries = GetEnvOrDefault("REDIS_MAX_RETRIES", 3)
+	opt.MinRetryBackoff = 100 * time.Millisecond
+	opt.MaxRetryBackoff = 800 * time.Millisecond
+	opt.DialTimeout = 5 * time.Second
+	opt.ReadTimeout = 5 * time.Second
+	opt.WriteTimeout = 5 * time.Second
 	RDB = redis.NewClient(opt)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	// 启动探测：最多 5 次、间隔 1s。历史上这里直接 FatalLog 退出进程，导致
+	// Redis 代理抖动一次就把整台 new-api 打成 CRASHED（502）；改为重试耗尽后
+	// 降级为「无 Redis 模式」继续启动，会话/缓存退化到进程内存，站点仍可用。
+	attempts := GetEnvOrDefault("REDIS_PING_ATTEMPTS", 5)
+	if attempts <= 0 {
+		attempts = 1
+	}
+	for i := 1; i <= attempts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err = RDB.Ping(ctx).Result()
+		cancel()
+		if err == nil {
+			if DebugEnabled {
+				SysLog(LogText("Redis connected to %s", opt.Addr))
+				SysLog(LogText("Redis database: %d", opt.DB))
+			}
+			return nil
+		}
+		if i < attempts {
+			SysError(LogText("Redis ping attempt %d/%d failed: %s, retrying", i, attempts, err.Error()))
+			time.Sleep(time.Second)
+		}
+	}
+	// 重试仍失败：不退出进程，也不把 RDB 置空（大量调用点直接 common.RDB.XXX
+	// 会空指针 panic）。保留客户端、置 RedisEnabled=false 走内存路径，并起后台
+	// 协程持续重连，Redis 一恢复就自动切回。
+	RedisEnabled = false
+	SysError(LogText("Redis ping test failed after %d attempts: %s; continuing WITHOUT Redis (session cache falls back to process memory), background reconnect started", attempts, err.Error()))
+	go watchRedisRecovery(opt)
+	return nil
+}
 
-	_, err = RDB.Ping(ctx).Result()
-	if err != nil {
-		FatalLog(LogText("Redis ping test failed: %s", err.Error()))
+// watchRedisRecovery 在 Redis 启动探测失败后持续尝试重连。
+// 一旦 Ping 成功就把 RedisEnabled 重新打开，让会话缓存/限流等回到 Redis 路径，
+// 不需要人工重启节点。
+func watchRedisRecovery(opt *redis.Options) {
+	for {
+		time.Sleep(15 * time.Second)
+		client := redis.NewClient(opt)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := client.Ping(ctx).Result()
+		cancel()
+		if err != nil {
+			_ = client.Close()
+			continue
+		}
+		RDB = client
+		RedisEnabled = true
+		SysLog(LogText("Redis recovered at %s, cache path re-enabled", opt.Addr))
+		return
 	}
-	if DebugEnabled {
-		SysLog(LogText("Redis connected to %s", opt.Addr))
-		SysLog(LogText("Redis database: %d", opt.DB))
-	}
-	return err
 }
 
 func ParseRedisOption() *redis.Options {
