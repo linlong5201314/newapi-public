@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/go-redis/redis/v8"
 )
 
 // group2model2channels 内存索引：group -> model -> ownerId -> enabled channelIds。
@@ -29,6 +31,15 @@ var channelCachePublishMu sync.Mutex
 var channelCachePublishPending bool
 
 const channelCacheEventChannel = "new-api:channels:changed"
+
+// channelCacheEventSettleDelay coalesces a burst of invalidation events into one
+// reload. Without it, a channel edit that touches N rows (or N nodes starting up
+// at the same time) turns into N full table scans per node.
+const channelCacheEventSettleDelay = 500 * time.Millisecond
+
+// channelCacheNodeID identifies this process so a node can ignore the
+// invalidation event it published itself.
+var channelCacheNodeID = fmt.Sprintf("%d-%06d", time.Now().UnixNano(), rand.Intn(1000000))
 
 func publishChannelCacheChange() {
 	if !common.RedisEnabled || common.RDB == nil {
@@ -49,7 +60,10 @@ func publishChannelCacheChange() {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if err := common.RDB.Publish(ctx, channelCacheEventChannel, common.GetTimestamp()).Err(); err != nil {
+		// Payload carries the publisher identity so the origin node can drop its
+		// own event instead of reloading the whole cache for a write it just did.
+		payload := channelCacheNodeID + ":" + fmt.Sprintf("%d", common.GetTimestamp())
+		if err := common.RDB.Publish(ctx, channelCacheEventChannel, payload).Err(); err != nil {
 			common.SysError(common.LogText("channel cache event publish failed: %s", err.Error()))
 		}
 	}()
@@ -67,11 +81,25 @@ func StartChannelCacheEvents(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case _, ok := <-sub.Channel():
+			case msg, ok := <-sub.Channel():
 				if !ok {
 					return
 				}
-				InitChannelCache()
+				// Ignore the event this node just published: the cache it holds is
+				// already the state it wrote, and reacting to it is what turned the
+				// invalidation bus into a self-sustaining reload loop.
+				if origin, _, found := strings.Cut(msg.Payload, ":"); found && origin == channelCacheNodeID {
+					continue
+				}
+				// Coalesce a burst of events (multi-row edit, several nodes writing
+				// in the same second) into a single reload.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(channelCacheEventSettleDelay):
+				}
+				drainChannelCacheEvents(sub)
+				reloadChannelCache(false)
 			}
 		}
 	}()
@@ -87,14 +115,41 @@ func StartChannelCacheEvents(ctx context.Context) {
 					continue
 				}
 				// Periodic sync remains the fallback when pub/sub reconnects or
-				// a short Redis outage drops the invalidation event.
-				InitChannelCache()
+				// a short Redis outage drops the invalidation event. It must not
+				// re-announce, or the fleet answers itself forever.
+				reloadChannelCache(false)
 			}
 		}
 	}()
 }
 
+// drainChannelCacheEvents discards events already queued behind the one that
+// triggered the pending reload, so a burst costs one reload instead of N.
+func drainChannelCacheEvents(sub *redis.PubSub) {
+	for {
+		select {
+		case _, ok := <-sub.Channel():
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+// InitChannelCache reloads the in-memory channel index and announces the change
+// so peer nodes reload too. Call it only after this process changed the database;
+// reloads triggered by a peer announcement must use reloadChannelCache(false).
 func InitChannelCache() {
+	reloadChannelCache(true)
+}
+
+// reloadChannelCache rebuilds the index. publish is false for reloads that are
+// themselves the result of a peer invalidation (or the periodic safety tick):
+// re-announcing those makes every node answer every other node's announcement,
+// which is an unbounded reload loop across the whole fleet.
+func reloadChannelCache(publish bool) {
 	if !common.MemoryCacheEnabled {
 		InvalidatePricingCache()
 		rebuildTaskAliasView()
@@ -179,6 +234,10 @@ func InitChannelCache() {
 	// invalidating the pricing cache, otherwise the reversed order deadlocks.
 	InvalidatePricingCache()
 	rebuildTaskAliasView()
+	if !publish {
+		common.SysLog(common.LogText("channels reloaded from peer invalidation"))
+		return
+	}
 	common.SysLog(common.LogText("channels synced from database"))
 	publishChannelCacheChange()
 }
@@ -196,7 +255,8 @@ func SyncChannelCache(frequency int) {
 					common.SysError(common.LogText("channel cache sync recovered from panic: %v", recovered))
 				}
 			}()
-			InitChannelCache()
+			// The periodic safety reload is not a change: never re-announce it.
+			reloadChannelCache(false)
 		}()
 	}
 }
