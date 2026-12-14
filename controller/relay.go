@@ -250,8 +250,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			decision = service.PolicyDecision{Action: "stop", Reason: "response_already_started", Source: "system"}
 		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
-		// 渠道健康度：只把「上游侧」失败计入降权，客户端参数错误不算渠道的问题。
-		if types.IsChannelError(newAPIError) || newAPIError.StatusCode >= 500 || newAPIError.StatusCode == http.StatusTooManyRequests {
+		// 渠道健康度：只把「上游侧真实故障」计入降权。
+		// 429 是限流（多为多密钥轮换到配额用尽的 key），不代表渠道不可用；
+		// 若把 429 也算失败，一个只有单渠道的模型会因几次限流被整渠道隔离，
+		// 之后所有请求都 500「No available channel」——这是历史故障的根因。
+		if types.IsChannelError(newAPIError) || newAPIError.StatusCode >= 500 {
 			model.RecordChannelOutcome(channel.Id, false, 0)
 		}
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
