@@ -396,7 +396,11 @@ func canManageTargetRole(myRole int, targetRole int) bool {
 func GetUser(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
-		common.ApiError(c, err)
+		// 非数字 id（例如 /api/user/dashboard 被 /:id 影子路由吞掉）不是服务端故障，不能回 500
+		c.JSON(http.StatusNotFound, gin.H{
+			"success": false,
+			"message": "Invalid user id",
+		})
 		return
 	}
 	user, err := model.GetUserById(id, false)
